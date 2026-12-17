@@ -113,7 +113,7 @@ def get_kiosk_me(
 
 @router.post("/kiosk-punch", response_model=KioskPunchResponse)
 async def kiosk_punch(
-    punch_type: Literal["auto", "check_in", "check_out"] = Form("auto"),
+    punch_type: Literal["auto", "punch", "check_in", "check_out"] = Form("punch"),
     images: list[UploadFile] = File(default=[]),
     image: Optional[UploadFile] = File(default=None),
     kiosk: KioskAuthContext = Depends(require_kiosk_auth),

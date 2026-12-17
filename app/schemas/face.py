@@ -24,7 +24,8 @@ class KioskPunchResponse(BaseModel):
     employee_name: Optional[str] = None
     department: Optional[str] = None
     job_title: Optional[str] = None
-    punch_type: Optional[Literal["check_in", "check_out"]] = None
+    punch_type: Optional[Literal["punch", "check_in", "check_out"]] = None
+    is_first_punch: Optional[bool] = None
     punched_at: Optional[str] = None
     work_date: Optional[str] = None
     daily_status: Optional[str] = None

@@ -397,7 +397,7 @@ def process_kiosk_punch(
     face_engine: FaceEngine,
     app_settings: Settings,
     image_frames: list[bytes],
-    punch_type: Literal["auto", "check_in", "check_out"] = "auto",
+    punch_type: Literal["auto", "punch", "check_in", "check_out"] = "punch",
 ) -> KioskPunchResponse:
     t_total = time.perf_counter()
     timings: dict[str, float] = {}
@@ -498,7 +498,7 @@ def process_kiosk_punch(
         local_dt = now_utc.astimezone(ZoneInfo(tz_name))
         work_date_str = local_dt.date().isoformat()
 
-        # Check cooldown & determine check_in vs check_out
+        # Check cooldown & whether this is the member's first punch today
         cooldown_sec = int(ws_settings.get("cooldown_seconds", 60))
         t0 = time.perf_counter()
         today_logs = (
@@ -530,6 +530,7 @@ def process_kiosk_punch(
                     department=best.get("department"),
                     job_title=best.get("job_title"),
                     punch_type=last_log["punch_type"],
+                    is_first_punch=False,
                     punched_at=last_log["punched_at"],
                     work_date=work_date_str,
                     match_score=similarity,
@@ -541,13 +542,9 @@ def process_kiosk_punch(
                     message=f"Already punched recently, {best['full_name']}.",
                 )
 
-        resolved_type: Literal["check_in", "check_out"]
-        if punch_type in ("check_in", "check_out"):
-            resolved_type = punch_type
-        elif not today_logs:
-            resolved_type = "check_in"
-        else:
-            resolved_type = "check_out" if today_logs[0]["punch_type"] == "check_in" else "check_in"
+        # Unified punch type: no Check In / Check Out split; DB treats earliest punch as First In and latest as Last Out
+        is_first_punch = len(today_logs) == 0
+        resolved_type: Literal["punch"] = "punch"
 
         t0 = time.perf_counter()
         snapshot_ref = upload_attendance_photo(
@@ -595,14 +592,13 @@ def process_kiosk_punch(
 
         outcome = "needs_review" if review_status == "needs_review" else "matched"
 
-        action_word = "Checked in" if resolved_type == "check_in" else "Checked out"
         time_label = local_dt.strftime("%I:%M %p").lstrip("0")
         msg = (
-            f"{action_word} at {time_label} (flagged for HR visual check)"
+            f"Punch at {time_label} (flagged for HR visual check)"
             if review_status == "needs_review"
-            else f"Welcome, {best['full_name']}! {action_word} at {time_label}"
-            if resolved_type == "check_in"
-            else f"Goodbye, {best['full_name']}! {action_word} at {time_label}"
+            else f"Welcome, {best['full_name']}! First punch (In) at {time_label}"
+            if is_first_punch
+            else f"Punch recorded for {best['full_name']} at {time_label}"
         )
 
         return KioskPunchResponse(
@@ -613,6 +609,7 @@ def process_kiosk_punch(
             department=best.get("department"),
             job_title=best.get("job_title"),
             punch_type=resolved_type,
+            is_first_punch=is_first_punch,
             punched_at=now_utc.isoformat(),
             work_date=work_date_str,
             daily_status=daily.get("status") if isinstance(daily, dict) else None,
