@@ -546,16 +546,21 @@ def process_kiosk_punch(
         is_first_punch = len(today_logs) == 0
         resolved_type: Literal["punch"] = "punch"
 
-        t0 = time.perf_counter()
-        snapshot_ref = upload_attendance_photo(
-            db=db,
-            bucket=app_settings.private_bucket,
-            workspace_id=kiosk.workspace_id,
-            user_id=user_id,
-            kind=f"kiosk_{resolved_type}",
-            image_bytes=image_bytes,
-        )
-        timings["photo_upload_ms"] = _ms(t0)
+        # Save kiosk photo only for borderline matches (`needs_review`) to avoid unwanted storage & upload latency
+        snapshot_ref: Optional[str] = None
+        if review_status == "needs_review":
+            t0 = time.perf_counter()
+            snapshot_ref = upload_attendance_photo(
+                db=db,
+                bucket=app_settings.private_bucket,
+                workspace_id=kiosk.workspace_id,
+                user_id=user_id,
+                kind=f"kiosk_{resolved_type}",
+                image_bytes=image_bytes,
+            )
+            timings["photo_upload_ms"] = _ms(t0)
+        else:
+            timings["photo_upload_ms"] = 0.0
 
         t0 = time.perf_counter()
         db.table("attendance_logs").insert(

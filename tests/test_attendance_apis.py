@@ -219,6 +219,79 @@ def test_kiosk_punch_matches_and_logs_check_in():
         assert body["review_status"] == "verified"
         assert body["blink_detected"] is True
         assert body["antispoof_score"] == 0.94
+        assert mock_db.storage.from_.return_value.upload.call_count == 0
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_kiosk_punch_uploads_snapshot_only_when_needs_review():
+    mock_db = MagicMock()
+
+    def table_side_effect(name):
+        if name == "attendance_settings":
+            return _make_query_chain(
+                {
+                    "workspace_id": "ws-1",
+                    "timezone": "Asia/Kolkata",
+                    "allow_kiosk_punch": True,
+                    "face_match_threshold": 0.5,
+                    "review_band_delta": 0.06,
+                    "min_liveness_score": 0.45,
+                    "cooldown_seconds": 60,
+                }
+            )
+        if name == "attendance_logs":
+            return _make_query_chain([])
+        return _make_query_chain([])
+
+    def rpc_side_effect(fn_name, _params):
+        chain = MagicMock()
+        if fn_name == "match_workspace_face":
+            chain.execute.return_value = SimpleNamespace(
+                data=[
+                    {
+                        "member_id": "mem-emp-1",
+                        "user_id": "user-emp-1",
+                        "full_name": "Priya Nair",
+                        "department": "sales",
+                        "job_title": "Account Executive",
+                        "similarity": 0.46,
+                    }
+                ]
+            )
+        elif fn_name == "recompute_daily_attendance":
+            chain.execute.return_value = SimpleNamespace(data={"status": "present"})
+        return chain
+
+    mock_db.table.side_effect = table_side_effect
+    mock_db.rpc.side_effect = rpc_side_effect
+    mock_db.storage.from_.return_value.upload.return_value = None
+
+    mock_engine = MagicMock()
+    mock_engine.verify_burst_and_extract.return_value = FaceExtractionResult(
+        embedding=[0.02] * 512,
+        liveness_score=0.91,
+        sharpness=130.0,
+        brightness=125.0,
+        model_version="insightface_buffalo_l",
+        antispoof_score=0.94,
+        blink_detected=True,
+    )
+
+    app.dependency_overrides[require_kiosk_auth] = _fake_kiosk_ctx
+    app.dependency_overrides[get_service_client] = lambda: mock_db
+    app.dependency_overrides[get_face_engine] = lambda: mock_engine
+    try:
+        client = TestClient(app)
+        res = client.post(
+            "/api/v1/face/kiosk-punch",
+            files=[("images", ("f1.jpg", b"fake-jpeg-1", "image/jpeg"))],
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["matched"] is True
+        assert body["review_status"] == "needs_review"
+        assert mock_db.storage.from_.return_value.upload.call_count == 1
     finally:
         app.dependency_overrides.clear()
 
