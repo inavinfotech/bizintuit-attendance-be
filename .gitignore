@@ -36,9 +36,15 @@ models/*.pth
 models/*.bin
 .insightface/
 
-# Logs
+# Logs & local timing SQLite databases
 logs/
 *.log
+db/*.sqlite
+db/*.sqlite3
+db/*.sqlite3-*
+db/*.db
+*.sqlite3
+*.db
 
 # Editor & OS files
 .vscode/*

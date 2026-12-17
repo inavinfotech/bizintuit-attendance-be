@@ -1,4 +1,5 @@
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from threading import Lock
 from typing import Optional
 
@@ -12,6 +13,10 @@ from app.services.anti_spoof import AntiSpoofUnavailableError, get_anti_spoof
 class FaceEngineError(ValueError):
     """Raised when an image or burst does not contain a valid, live single face."""
 
+    def __init__(self, message: str, timings_ms: Optional[dict[str, float]] = None):
+        super().__init__(message)
+        self.timings_ms: dict[str, float] = timings_ms or {}
+
 
 @dataclass
 class FaceExtractionResult:
@@ -22,6 +27,7 @@ class FaceExtractionResult:
     model_version: str
     antispoof_score: Optional[float] = None
     blink_detected: Optional[bool] = None
+    timings_ms: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -34,6 +40,19 @@ class _AnalyzedFrame:
     eye_ratio: Optional[float]
     pose: Optional[np.ndarray]
     face_crop_gray: np.ndarray
+    timings_ms: dict[str, float] = field(default_factory=dict)
+
+
+def _elapsed_ms(start_ts: float) -> float:
+    return round((time.perf_counter() - start_ts) * 1000.0, 2)
+
+
+def _merge_frame_timings(frames: list[_AnalyzedFrame]) -> dict[str, float]:
+    keys = ("model_load_ms", "decode_ms", "detection_embedding_ms", "quality_ms", "antispoof_ms")
+    merged: dict[str, float] = {}
+    for k in keys:
+        merged[k] = round(sum(float(f.timings_ms.get(k, 0.0)) for f in frames), 2)
+    return merged
 
 
 class FaceEngine:
@@ -151,22 +170,47 @@ class FaceEngine:
         return arr
 
     def _analyze_frame(self, image_bytes: bytes, *, for_enrollment: bool = False) -> _AnalyzedFrame:
+        timings: dict[str, float] = {}
+
+        t0 = time.perf_counter()
         self._ensure_loaded()
+        timings["model_load_ms"] = _elapsed_ms(t0)
+
+        t0 = time.perf_counter()
         img = self.decode_image(image_bytes)
+        timings["decode_ms"] = _elapsed_ms(t0)
+
+        t0 = time.perf_counter()
         faces = self._app.get(img)
-
         if not faces:
-            raise FaceEngineError("No face detected. Please stand directly in front of the camera.")
+            timings["detection_embedding_ms"] = _elapsed_ms(t0)
+            raise FaceEngineError(
+                "No face detected. Please stand directly in front of the camera.",
+                timings_ms=timings,
+            )
         if len(faces) > 1:
-            raise FaceEngineError("Multiple faces detected. Only one person should be in front of the camera.")
-
+            timings["detection_embedding_ms"] = _elapsed_ms(t0)
+            raise FaceEngineError(
+                "Multiple faces detected. Only one person should be in front of the camera.",
+                timings_ms=timings,
+            )
         face = faces[0]
-        liveness_score, sharpness, brightness, small_gray = self._compute_quality_and_liveness(img, face)
-        if for_enrollment and sharpness < 45.0:
-            raise FaceEngineError("Enrollment photo needs sharper focus. Hold still in good lighting.")
+        embedding = self._normalized_embedding(face)
+        timings["detection_embedding_ms"] = _elapsed_ms(t0)
+
+        t0 = time.perf_counter()
+        try:
+            liveness_score, sharpness, brightness, small_gray = self._compute_quality_and_liveness(img, face)
+            if for_enrollment and sharpness < 45.0:
+                raise FaceEngineError("Enrollment photo needs sharper focus. Hold still in good lighting.")
+        except FaceEngineError as exc:
+            timings["quality_ms"] = _elapsed_ms(t0)
+            raise FaceEngineError(str(exc), timings_ms=timings) from exc
+        timings["quality_ms"] = _elapsed_ms(t0)
 
         settings = get_settings()
         antispoof_score: Optional[float] = None
+        t0 = time.perf_counter()
         if settings.anti_spoof_enabled:
             try:
                 antispoof_score = get_anti_spoof().predict_live_score(
@@ -175,13 +219,15 @@ class FaceEngine:
                     required=settings.anti_spoof_require_model,
                 )
             except AntiSpoofUnavailableError as exc:
-                raise FaceEngineError(str(exc)) from exc
+                timings["antispoof_ms"] = _elapsed_ms(t0)
+                raise FaceEngineError(str(exc), timings_ms=timings) from exc
+        timings["antispoof_ms"] = _elapsed_ms(t0)
 
         pose_raw = getattr(face, "pose", None)
         pose = np.asarray(pose_raw, dtype=np.float32) if pose_raw is not None else None
 
         return _AnalyzedFrame(
-            embedding=self._normalized_embedding(face),
+            embedding=embedding,
             liveness_score=liveness_score,
             sharpness=sharpness,
             brightness=brightness,
@@ -189,18 +235,24 @@ class FaceEngine:
             eye_ratio=self._eye_openness_ratio(face),
             pose=pose,
             face_crop_gray=small_gray,
+            timings_ms=timings,
         )
 
     def extract_embedding(self, image_bytes: bytes, *, for_enrollment: bool = False) -> FaceExtractionResult:
+        t_total = time.perf_counter()
         analyzed = self._analyze_frame(image_bytes, for_enrollment=for_enrollment)
+        timings = dict(analyzed.timings_ms)
         settings = get_settings()
         if (
             analyzed.antispoof_score is not None
             and analyzed.antispoof_score < settings.min_antispoof_score
         ):
+            timings["total_engine_ms"] = _elapsed_ms(t_total)
             raise FaceEngineError(
-                "Spoof attempt detected (photo or screen replay). Please register a live person."
+                "Spoof attempt detected (photo or screen replay). Please register a live person.",
+                timings_ms=timings,
             )
+        timings["total_engine_ms"] = _elapsed_ms(t_total)
         return FaceExtractionResult(
             embedding=[float(x) for x in analyzed.embedding.tolist()],
             liveness_score=analyzed.liveness_score,
@@ -208,6 +260,7 @@ class FaceEngine:
             brightness=analyzed.brightness,
             model_version=f"insightface_{self.model_name}",
             antispoof_score=analyzed.antispoof_score,
+            timings_ms=timings,
         )
 
     def verify_burst_and_extract(self, frame_bytes_list: list[bytes]) -> FaceExtractionResult:
@@ -217,6 +270,7 @@ class FaceEngine:
           2. MiniFASNet ONNX anti-spoof classification (when model weights exist)
           3. Multi-Frame Active Liveness (pixel variance, eye blink EAR delta, 3D pose delta)
         """
+        t_total = time.perf_counter()
         settings = get_settings()
         frames = [b for b in frame_bytes_list if b]
         if not frames:
@@ -227,7 +281,18 @@ class FaceEngine:
                 "Multi-frame liveness check requires at least 2 camera frames. Please scan using the kiosk."
             )
 
-        analyzed = [self._analyze_frame(b, for_enrollment=False) for b in frames]
+        analyzed: list[_AnalyzedFrame] = []
+        try:
+            for b in frames:
+                analyzed.append(self._analyze_frame(b, for_enrollment=False))
+        except FaceEngineError as exc:
+            merged_err = _merge_frame_timings(analyzed)
+            for k, v in (exc.timings_ms or {}).items():
+                merged_err[k] = round(merged_err.get(k, 0.0) + float(v), 2)
+            merged_err["total_engine_ms"] = _elapsed_ms(t_total)
+            raise FaceEngineError(str(exc), timings_ms=merged_err) from exc
+
+        timings = _merge_frame_timings(analyzed)
 
         # 1. Anti-spoof ONNX evaluation across burst
         spoof_scores = [f.antispoof_score for f in analyzed if f.antispoof_score is not None]
@@ -235,11 +300,14 @@ class FaceEngine:
         if spoof_scores:
             avg_antispoof = round(sum(spoof_scores) / len(spoof_scores), 4)
             if avg_antispoof < settings.min_antispoof_score:
+                timings["total_engine_ms"] = _elapsed_ms(t_total)
                 raise FaceEngineError(
-                    "Spoof attempt detected (printed photo or phone screen). Please scan in person."
+                    "Spoof attempt detected (printed photo or phone screen). Please scan in person.",
+                    timings_ms=timings,
                 )
 
         # 2. Multi-frame identity + active blink/motion evaluation
+        t_live = time.perf_counter()
         blink_detected: Optional[bool] = None
         base = analyzed[0]
         if len(analyzed) >= 2:
@@ -247,8 +315,11 @@ class FaceEngine:
             for item in analyzed[1:]:
                 pair_sim = float(np.dot(base.embedding, item.embedding))
                 if pair_sim < 0.65:
+                    timings["liveness_ms"] = _elapsed_ms(t_live)
+                    timings["total_engine_ms"] = _elapsed_ms(t_total)
                     raise FaceEngineError(
-                        "Face changed or moved out of frame during scan. Please hold steady and try again."
+                        "Face changed or moved out of frame during scan. Please hold steady and try again.",
+                        timings_ms=timings,
                     )
                 mad = float(
                     np.mean(
@@ -262,8 +333,11 @@ class FaceEngine:
                     max_crop_mad = mad
 
             if max_crop_mad < 0.8:
+                timings["liveness_ms"] = _elapsed_ms(t_live)
+                timings["total_engine_ms"] = _elapsed_ms(t_total)
                 raise FaceEngineError(
-                    "Frozen or duplicate camera frames detected. Static images are not accepted."
+                    "Frozen or duplicate camera frames detected. Static images are not accepted.",
+                    timings_ms=timings,
                 )
 
             ears = [f.eye_ratio for f in analyzed if f.eye_ratio is not None]
@@ -280,12 +354,18 @@ class FaceEngine:
             # without MiniFASNet, require clearer blink or head motion.
             if avg_antispoof is not None:
                 if not blink_detected and pose_delta < 0.35 and max_crop_mad < 1.5:
+                    timings["liveness_ms"] = _elapsed_ms(t_live)
+                    timings["total_engine_ms"] = _elapsed_ms(t_total)
                     raise FaceEngineError(
-                        "No natural movement detected. Please blink naturally or move slightly while scanning."
+                        "No natural movement detected. Please blink naturally or move slightly while scanning.",
+                        timings_ms=timings,
                     )
             elif not blink_detected and pose_delta < 0.8:
+                timings["liveness_ms"] = _elapsed_ms(t_live)
+                timings["total_engine_ms"] = _elapsed_ms(t_total)
                 raise FaceEngineError(
-                    "No natural movement detected. Please blink naturally or turn your head slightly while scanning."
+                    "No natural movement detected. Please blink naturally or turn your head slightly while scanning.",
+                    timings_ms=timings,
                 )
 
         # Average embeddings across the burst and re-normalize to unit length
@@ -293,6 +373,8 @@ class FaceEngine:
         norm = float(np.linalg.norm(avg_emb))
         if norm > 0:
             avg_emb = avg_emb / norm
+        timings["liveness_ms"] = _elapsed_ms(t_live)
+        timings["total_engine_ms"] = _elapsed_ms(t_total)
 
         avg_passive = sum(f.liveness_score for f in analyzed) / len(analyzed)
         if avg_antispoof is not None:
@@ -310,6 +392,7 @@ class FaceEngine:
             model_version=f"insightface_{self.model_name}",
             antispoof_score=avg_antispoof,
             blink_detected=blink_detected,
+            timings_ms=timings,
         )
 
 

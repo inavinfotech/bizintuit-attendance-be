@@ -248,3 +248,110 @@ def test_kiosk_punch_rejects_spoof_attempt():
         assert "Spoof attempt" in res.json()["detail"]
     finally:
         app.dependency_overrides.clear()
+
+
+def test_sqlite_timing_logs_recorded_for_kiosk_punch_and_process(tmp_path, monkeypatch):
+    from app.config import get_settings
+    from app.db.timing_log_db import get_timing_log_db, reset_timing_log_db
+
+    db_file = tmp_path / "db" / "test_face_timings.sqlite3"
+    monkeypatch.setenv("TIMING_DB_PATH", str(db_file))
+    get_settings.cache_clear()
+    reset_timing_log_db()
+
+    mock_db = MagicMock()
+
+    def table_side_effect(name):
+        if name == "attendance_settings":
+            return _make_query_chain(
+                {
+                    "workspace_id": "ws-1",
+                    "timezone": "Asia/Kolkata",
+                    "allow_kiosk_punch": True,
+                    "face_match_threshold": 0.5,
+                    "review_band_delta": 0.06,
+                    "min_liveness_score": 0.45,
+                    "cooldown_seconds": 60,
+                }
+            )
+        return _make_query_chain([])
+
+    def rpc_side_effect(fn_name, _params):
+        chain = MagicMock()
+        if fn_name == "match_workspace_face":
+            chain.execute.return_value = SimpleNamespace(
+                data=[
+                    {
+                        "member_id": "mem-emp-1",
+                        "user_id": "user-emp-1",
+                        "full_name": "Priya Nair",
+                        "department": "sales",
+                        "job_title": "Account Executive",
+                        "similarity": 0.85,
+                    }
+                ]
+            )
+        elif fn_name == "recompute_daily_attendance":
+            chain.execute.return_value = SimpleNamespace(data={"status": "present"})
+        return chain
+
+    mock_db.table.side_effect = table_side_effect
+    mock_db.rpc.side_effect = rpc_side_effect
+    mock_db.storage.from_.return_value.upload.return_value = None
+
+    mock_engine = MagicMock()
+    mock_engine.verify_burst_and_extract.return_value = FaceExtractionResult(
+        embedding=[0.02] * 512,
+        liveness_score=0.92,
+        sharpness=130.0,
+        brightness=125.0,
+        model_version="insightface_buffalo_l",
+        antispoof_score=0.95,
+        blink_detected=True,
+        timings_ms={
+            "decode_ms": 12.4,
+            "detection_embedding_ms": 84.1,
+            "quality_ms": 3.2,
+            "antispoof_ms": 21.5,
+            "liveness_ms": 4.0,
+            "total_engine_ms": 125.2,
+        },
+    )
+
+    app.dependency_overrides[require_kiosk_auth] = _fake_kiosk_ctx
+    app.dependency_overrides[get_service_client] = lambda: mock_db
+    app.dependency_overrides[get_face_engine] = lambda: mock_engine
+    try:
+        client = TestClient(app)
+        res = client.post(
+            "/api/v1/face/kiosk-punch",
+            data={"punch_type": "check_in"},
+            files=[
+                ("images", ("f1.jpg", b"fake-jpeg-1", "image/jpeg")),
+                ("images", ("f2.jpg", b"fake-jpeg-2", "image/jpeg")),
+            ],
+        )
+        assert res.status_code == 200
+        assert db_file.is_file()
+
+        timing_db = get_timing_log_db()
+        face_logs = timing_db.fetch_recent_face_logs(limit=10)
+        assert len(face_logs) == 1
+        row = face_logs[0]
+        assert row["operation"] == "kiosk_punch"
+        assert row["outcome"] == "matched"
+        assert row["decode_ms"] == 12.4
+        assert row["detection_embedding_ms"] == 84.1
+        assert row["antispoof_ms"] == 21.5
+        assert row["face_search_ms"] is not None
+        assert row["total_ms"] >= 0
+
+        proc_logs = timing_db.fetch_recent_process_logs(limit=10)
+        assert len(proc_logs) == 1
+        assert proc_logs[0]["path"] == "/api/v1/face/kiosk-punch"
+        assert proc_logs[0]["status_code"] == 200
+    finally:
+        app.dependency_overrides.clear()
+        reset_timing_log_db()
+        monkeypatch.delenv("TIMING_DB_PATH", raising=False)
+        get_settings.cache_clear()

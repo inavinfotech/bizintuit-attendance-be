@@ -28,6 +28,8 @@ class Settings(BaseSettings):
     anti_spoof_normalize: bool = False
     min_antispoof_score: float = 0.55
     private_bucket: str = "bizintuit-private"
+    timing_logs_enabled: bool = True
+    timing_db_path: str = "db/face_timing_logs.sqlite3"
 
     @property
     def cors_origins(self) -> list[str]:
