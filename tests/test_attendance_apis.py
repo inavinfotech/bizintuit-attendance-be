@@ -504,3 +504,32 @@ def test_sqlite_timing_logs_recorded_for_kiosk_punch_and_process(tmp_path, monke
         reset_timing_log_db()
         monkeypatch.delenv("TIMING_DB_PATH", raising=False)
         get_settings.cache_clear()
+
+
+def test_face_engine_uses_lean_allowed_modules_and_det_size(monkeypatch):
+    import sys
+    from app.config import get_settings
+    from app.services.face_engine import FaceEngine
+
+    captured = {}
+
+    class FakeFaceAnalysis:
+        def __init__(self, **kwargs):
+            captured["init"] = kwargs
+
+        def prepare(self, **kwargs):
+            captured["prepare"] = kwargs
+
+    fake_insightface_app = SimpleNamespace(FaceAnalysis=FakeFaceAnalysis)
+    fake_insightface = SimpleNamespace(app=fake_insightface_app)
+    monkeypatch.setitem(sys.modules, "insightface", fake_insightface)
+    monkeypatch.setitem(sys.modules, "insightface.app", fake_insightface_app)
+    get_settings.cache_clear()
+
+    engine = FaceEngine(model_name="buffalo_l")
+    engine.warm_up()
+
+    assert captured["init"]["name"] == "buffalo_l"
+    assert captured["init"]["allowed_modules"] == ["detection", "recognition", "landmark_2d_106"]
+    assert captured["init"]["providers"] == ["CPUExecutionProvider"]
+    assert captured["prepare"] == {"ctx_id": -1, "det_size": (480, 480)}

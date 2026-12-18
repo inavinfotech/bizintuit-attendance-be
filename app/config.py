@@ -18,6 +18,8 @@ class Settings(BaseSettings):
     allowed_origins: str = "http://localhost:5173,http://localhost:5174"
 
     face_model_name: str = "buffalo_l"
+    face_det_size: int = 480
+    face_allowed_modules: str = "detection,recognition,landmark_2d_106"
     preload_face_model: bool = False
     default_face_threshold: float = 0.50
     min_liveness_score: float = 0.45
@@ -34,6 +36,11 @@ class Settings(BaseSettings):
     @property
     def cors_origins(self) -> list[str]:
         return [o.strip() for o in self.allowed_origins.split(",") if o.strip()]
+
+    @property
+    def allowed_face_modules(self) -> list[str] | None:
+        modules = [m.strip() for m in self.face_allowed_modules.split(",") if m.strip()]
+        return modules or None
 
 
 @lru_cache

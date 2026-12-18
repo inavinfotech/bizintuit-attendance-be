@@ -1,3 +1,5 @@
+import ctypes
+import gc
 import time
 from dataclasses import dataclass, field
 from threading import Lock
@@ -55,6 +57,15 @@ def _merge_frame_timings(frames: list[_AnalyzedFrame]) -> dict[str, float]:
     return merged
 
 
+def _trim_process_memory() -> None:
+    """Ask glibc to return freed ONNX model-load pages back to the OS."""
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except OSError:
+        pass
+
+
 class FaceEngine:
     """InsightFace + MiniFASNet ONNX + Multi-Frame Active Liveness engine."""
 
@@ -71,12 +82,17 @@ class FaceEngine:
                 return
             from insightface.app import FaceAnalysis
 
+            settings = get_settings()
+            det_dim = max(160, int(settings.face_det_size))
             app = FaceAnalysis(
                 name=self.model_name,
+                allowed_modules=settings.allowed_face_modules,
                 providers=["CPUExecutionProvider"],
             )
-            app.prepare(ctx_id=-1, det_size=(640, 640))
+            app.prepare(ctx_id=-1, det_size=(det_dim, det_dim))
             self._app = app
+            # Drop unused InsightFace modules (e.g., genderage / 3D pose) freed during init.
+            _trim_process_memory()
 
     def warm_up(self) -> None:
         self._ensure_loaded()
