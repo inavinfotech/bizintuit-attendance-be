@@ -10,6 +10,10 @@ class HRLoginRequest(BaseModel):
 class KioskCreateRequest(BaseModel):
     name: str = Field(min_length=2, max_length=120)
     location_label: Optional[str] = Field(default=None, max_length=160)
+    latitude: Optional[float] = Field(default=None, ge=-90.0, le=90.0)
+    longitude: Optional[float] = Field(default=None, ge=-180.0, le=180.0)
+    geofence_radius_meters: int = Field(default=100, ge=25, le=5000)
+    geofence_enabled: bool = False
 
 
 class FaceReviewDecision(BaseModel):
@@ -34,5 +38,6 @@ class KioskPunchResponse(BaseModel):
     antispoof_score: Optional[float] = None
     blink_detected: Optional[bool] = None
     review_status: Optional[str] = None
+    distance_meters: Optional[float] = None
     cooldown_skipped: bool = False
     message: str

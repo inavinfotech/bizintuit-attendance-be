@@ -1,4 +1,5 @@
 import logging
+import math
 import time
 from datetime import datetime, timezone
 from typing import Literal, Optional
@@ -298,9 +299,26 @@ def revoke_member_face(
     return {"member_id": member_id, "status": row["status"], "revoked_at": row["revoked_at"]}
 
 
+def _haversine_distance_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    earth_radius_m = 6371000.0
+    d_lat = math.radians(lat2 - lat1)
+    d_lon = math.radians(lon2 - lon1)
+    a = (
+        math.sin(d_lat / 2.0) ** 2
+        + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(d_lon / 2.0) ** 2
+    )
+    return 2.0 * earth_radius_m * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+
+
 def create_kiosk(
     db: Client, ctx: WorkspaceAuthContext, payload: KioskCreateRequest
 ) -> dict:
+    if payload.geofence_enabled and (payload.latitude is None or payload.longitude is None):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Latitude and longitude are required when geofencing is enabled.",
+        )
+
     raw_token = generate_kiosk_token()
     token_hash = hash_kiosk_token(raw_token)
     res = (
@@ -310,6 +328,10 @@ def create_kiosk(
                 "workspace_id": ctx.workspace_id,
                 "name": payload.name.strip(),
                 "location_label": payload.location_label.strip() if payload.location_label else None,
+                "latitude": payload.latitude,
+                "longitude": payload.longitude,
+                "geofence_radius_meters": payload.geofence_radius_meters,
+                "geofence_enabled": payload.geofence_enabled,
                 "device_token_hash": token_hash,
                 "is_active": True,
                 "created_by": ctx.user_id,
@@ -323,6 +345,10 @@ def create_kiosk(
         "workspace_id": kiosk["workspace_id"],
         "name": kiosk["name"],
         "location_label": kiosk.get("location_label"),
+        "latitude": kiosk.get("latitude"),
+        "longitude": kiosk.get("longitude"),
+        "geofence_radius_meters": kiosk.get("geofence_radius_meters", 100),
+        "geofence_enabled": bool(kiosk.get("geofence_enabled", False)),
         "is_active": kiosk["is_active"],
         "created_at": kiosk["created_at"],
         "device_token": raw_token,  # Shown once upon pairing
@@ -332,7 +358,10 @@ def create_kiosk(
 def list_kiosks(db: Client, workspace_id: str) -> list[dict]:
     res = (
         db.table("attendance_kiosks")
-        .select("id, workspace_id, name, location_label, is_active, last_seen_at, created_at, revoked_at")
+        .select(
+            "id, workspace_id, name, location_label, latitude, longitude, "
+            "geofence_radius_meters, geofence_enabled, is_active, last_seen_at, created_at, revoked_at"
+        )
         .eq("workspace_id", workspace_id)
         .order("created_at", desc=True)
         .execute()
@@ -382,6 +411,10 @@ def get_kiosk_info(db: Client, kiosk: KioskAuthContext) -> dict:
         "kiosk_id": kiosk.kiosk_id,
         "kiosk_name": kiosk.name,
         "location_label": kiosk.location_label,
+        "latitude": kiosk.latitude,
+        "longitude": kiosk.longitude,
+        "geofence_radius_meters": kiosk.geofence_radius_meters,
+        "geofence_enabled": kiosk.geofence_enabled,
         "workspace_id": kiosk.workspace_id,
         "workspace_name": ws.get("name") if ws else "BizIntuit Workspace",
         "logo_url": ws.get("logo_url") if ws else None,
@@ -398,6 +431,8 @@ def process_kiosk_punch(
     app_settings: Settings,
     image_frames: list[bytes],
     punch_type: Literal["auto", "punch", "check_in", "check_out"] = "punch",
+    punch_latitude: Optional[float] = None,
+    punch_longitude: Optional[float] = None,
 ) -> KioskPunchResponse:
     t_total = time.perf_counter()
     timings: dict[str, float] = {}
@@ -418,6 +453,54 @@ def process_kiosk_punch(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=error_message,
             )
+
+        # Validate coordinates and enforce kiosk geofence before running heavy face inference
+        if (punch_latitude is None) != (punch_longitude is None):
+            error_message = "Both latitude and longitude must be provided together."
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=error_message)
+        if punch_latitude is not None and not (-90.0 <= punch_latitude <= 90.0):
+            error_message = "Invalid latitude coordinate."
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=error_message)
+        if punch_longitude is not None and not (-180.0 <= punch_longitude <= 180.0):
+            error_message = "Invalid longitude coordinate."
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=error_message)
+
+        distance_meters: Optional[float] = None
+        if (
+            kiosk.latitude is not None
+            and kiosk.longitude is not None
+            and punch_latitude is not None
+            and punch_longitude is not None
+        ):
+            distance_meters = round(
+                _haversine_distance_meters(
+                    kiosk.latitude,
+                    kiosk.longitude,
+                    punch_latitude,
+                    punch_longitude,
+                ),
+                2,
+            )
+
+        if kiosk.geofence_enabled and kiosk.latitude is not None and kiosk.longitude is not None:
+            if punch_latitude is None or punch_longitude is None:
+                outcome = "geofence_location_missing"
+                error_message = "Location access is required to punch at this geofenced kiosk. Please enable GPS/Location permission."
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=error_message,
+                )
+            max_radius = int(kiosk.geofence_radius_meters or 100)
+            if distance_meters is not None and distance_meters > max_radius:
+                outcome = "geofence_blocked"
+                error_message = (
+                    f"Outside allowed kiosk zone ({round(distance_meters)}m away; "
+                    f"maximum {max_radius}m allowed)."
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=error_message,
+                )
 
         t0 = time.perf_counter()
         try:
@@ -538,6 +621,7 @@ def process_kiosk_punch(
                     antispoof_score=extracted.antispoof_score,
                     blink_detected=extracted.blink_detected,
                     review_status=review_status,
+                    distance_meters=distance_meters,
                     cooldown_skipped=True,
                     message=f"Already punched recently, {best['full_name']}.",
                 )
@@ -576,6 +660,9 @@ def process_kiosk_punch(
                 "match_score": similarity,
                 "liveness_score": extracted.liveness_score,
                 "liveness_passed": True,
+                "punch_latitude": punch_latitude,
+                "punch_longitude": punch_longitude,
+                "distance_meters": distance_meters,
                 "snapshot_ref": snapshot_ref,
                 "review_status": review_status,
             }
@@ -623,6 +710,7 @@ def process_kiosk_punch(
             antispoof_score=extracted.antispoof_score,
             blink_detected=extracted.blink_detected,
             review_status=review_status,
+            distance_meters=distance_meters,
             cooldown_skipped=False,
             message=msg,
         )

@@ -533,3 +533,118 @@ def test_face_engine_uses_lean_allowed_modules_and_det_size(monkeypatch):
     assert captured["init"]["allowed_modules"] == ["detection", "recognition", "landmark_2d_106"]
     assert captured["init"]["providers"] == ["CPUExecutionProvider"]
     assert captured["prepare"] == {"ctx_id": -1, "det_size": (480, 480)}
+
+
+def _fake_geofenced_kiosk_ctx():
+    return KioskAuthContext(
+        kiosk_id="kiosk-geo-1",
+        workspace_id="ws-1",
+        name="Delhi Gate Tablet",
+        location_label="Main Gate",
+        latitude=28.613939,
+        longitude=77.209021,
+        geofence_radius_meters=100,
+        geofence_enabled=True,
+    )
+
+
+def test_geofenced_kiosk_blocks_missing_location_and_out_of_range():
+    mock_db = MagicMock()
+    mock_db.table.return_value = _make_query_chain({"allow_kiosk_punch": True})
+    mock_engine = MagicMock()
+
+    app.dependency_overrides[require_kiosk_auth] = _fake_geofenced_kiosk_ctx
+    app.dependency_overrides[get_service_client] = lambda: mock_db
+    app.dependency_overrides[get_face_engine] = lambda: mock_engine
+    try:
+        client = TestClient(app)
+        res_missing = client.post(
+            "/api/v1/face/kiosk-punch",
+            files=[("images", ("f1.jpg", b"fake-jpeg", "image/jpeg"))],
+        )
+        assert res_missing.status_code == 422
+        assert "Location access is required" in res_missing.json()["detail"]
+        assert mock_engine.verify_burst_and_extract.call_count == 0
+
+        # ~1.1 km away from (28.613939, 77.209021)
+        res_far = client.post(
+            "/api/v1/face/kiosk-punch",
+            data={"latitude": "28.623939", "longitude": "77.209021"},
+            files=[("images", ("f1.jpg", b"fake-jpeg", "image/jpeg"))],
+        )
+        assert res_far.status_code == 422
+        assert "Outside allowed kiosk zone" in res_far.json()["detail"]
+        assert mock_engine.verify_burst_and_extract.call_count == 0
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_geofenced_kiosk_allows_punch_inside_radius():
+    mock_db = MagicMock()
+
+    def table_side_effect(name):
+        if name == "attendance_settings":
+            return _make_query_chain(
+                {
+                    "workspace_id": "ws-1",
+                    "timezone": "Asia/Kolkata",
+                    "allow_kiosk_punch": True,
+                    "face_match_threshold": 0.5,
+                    "review_band_delta": 0.06,
+                    "min_liveness_score": 0.45,
+                    "cooldown_seconds": 60,
+                }
+            )
+        return _make_query_chain([])
+
+    def rpc_side_effect(fn_name, _params):
+        chain = MagicMock()
+        if fn_name == "match_workspace_face":
+            chain.execute.return_value = SimpleNamespace(
+                data=[
+                    {
+                        "member_id": "mem-emp-1",
+                        "user_id": "user-emp-1",
+                        "full_name": "Priya Nair",
+                        "department": "sales",
+                        "job_title": "Account Executive",
+                        "similarity": 0.84,
+                    }
+                ]
+            )
+        elif fn_name == "recompute_daily_attendance":
+            chain.execute.return_value = SimpleNamespace(data={"status": "present"})
+        return chain
+
+    mock_db.table.side_effect = table_side_effect
+    mock_db.rpc.side_effect = rpc_side_effect
+
+    mock_engine = MagicMock()
+    mock_engine.verify_burst_and_extract.return_value = FaceExtractionResult(
+        embedding=[0.02] * 512,
+        liveness_score=0.92,
+        sharpness=130.0,
+        brightness=125.0,
+        model_version="insightface_buffalo_l",
+        antispoof_score=0.94,
+        blink_detected=True,
+    )
+
+    app.dependency_overrides[require_kiosk_auth] = _fake_geofenced_kiosk_ctx
+    app.dependency_overrides[get_service_client] = lambda: mock_db
+    app.dependency_overrides[get_face_engine] = lambda: mock_engine
+    try:
+        client = TestClient(app)
+        # ~22 meters away from (28.613939, 77.209021)
+        res = client.post(
+            "/api/v1/face/kiosk-punch",
+            data={"latitude": "28.614139", "longitude": "77.209021"},
+            files=[("images", ("f1.jpg", b"fake-jpeg", "image/jpeg"))],
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["matched"] is True
+        assert body["distance_meters"] is not None
+        assert body["distance_meters"] < 100
+    finally:
+        app.dependency_overrides.clear()

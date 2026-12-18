@@ -48,6 +48,10 @@ class KioskAuthContext:
     workspace_id: str
     name: str
     location_label: Optional[str]
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    geofence_radius_meters: int = 100
+    geofence_enabled: bool = False
 
 
 def hash_kiosk_token(raw_token: str) -> str:
@@ -178,7 +182,10 @@ def require_kiosk_auth(
     token_hash = hash_kiosk_token(x_kiosk_token.strip())
     res = (
         db.table("attendance_kiosks")
-        .select("id, workspace_id, name, location_label, is_active")
+        .select(
+            "id, workspace_id, name, location_label, latitude, longitude, "
+            "geofence_radius_meters, geofence_enabled, is_active"
+        )
         .eq("device_token_hash", token_hash)
         .maybe_single()
         .execute()
@@ -203,6 +210,10 @@ def require_kiosk_auth(
         workspace_id=str(kiosk["workspace_id"]),
         name=str(kiosk["name"]),
         location_label=kiosk.get("location_label"),
+        latitude=float(kiosk["latitude"]) if kiosk.get("latitude") is not None else None,
+        longitude=float(kiosk["longitude"]) if kiosk.get("longitude") is not None else None,
+        geofence_radius_meters=int(kiosk.get("geofence_radius_meters") or 100),
+        geofence_enabled=bool(kiosk.get("geofence_enabled")),
     )
 
 
