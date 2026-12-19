@@ -301,6 +301,12 @@ def list_attendance_logs(
 def hr_manual_mark(
     db: Client, ctx: WorkspaceAuthContext, payload: HRManualMarkRequest
 ) -> dict:
+    if payload.requested_in is None and payload.requested_out is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please provide at least Requested In or Requested Out time.",
+        )
+
     settings = get_workspace_settings(db, ctx.workspace_id)
     if not settings.get("allow_manual_hr_mark", True):
         raise HTTPException(
@@ -399,6 +405,12 @@ def create_regularization(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="You already have a pending regularization request for this date.",
+        )
+
+    if payload.requested_in is None and payload.requested_out is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please provide at least Requested In or Requested Out time.",
         )
 
     settings = get_workspace_settings(db, ctx.workspace_id)
@@ -516,10 +528,7 @@ def decide_regularization(
     decided = upd.data[0]
 
     if payload.decision == "approved":
-        for ptype, ts in (
-            ("check_in", reg.get("requested_in")),
-            ("check_out", reg.get("requested_out")),
-        ):
+        for ts in (reg.get("requested_in"), reg.get("requested_out")):
             if ts:
                 db.table("attendance_logs").insert(
                     {
@@ -527,7 +536,7 @@ def decide_regularization(
                         "member_id": reg["member_id"],
                         "user_id": reg["user_id"],
                         "work_date": reg["work_date"],
-                        "punch_type": ptype,
+                        "punch_type": "punch",
                         "punched_at": ts,
                         "source": "regularization",
                         "liveness_passed": True,
@@ -546,20 +555,23 @@ def decide_regularization(
             },
         ).execute()
 
-        db.table("daily_attendance").update(
-            {
-                "status": reg["requested_status"]
-                if not reg.get("requested_in")
-                else ("present" if reg["requested_status"] == "present" else reg["requested_status"]),
-                "is_regularized": True,
-                "source_summary": "regularization",
-                "remarks": reg["reason"],
-                "updated_by": ctx.user_id,
-                "updated_at": _now_iso(),
-            }
-        ).eq("workspace_id", ctx.workspace_id).eq("member_id", reg["member_id"]).eq(
-            "work_date", reg["work_date"]
-        ).execute()
+        daily_patch = {
+            "is_regularized": True,
+            "source_summary": "regularization",
+            "remarks": reg["reason"],
+            "updated_by": ctx.user_id,
+            "updated_at": _now_iso(),
+        }
+        if (
+            reg.get("requested_status") == "wfh"
+            and not reg.get("requested_in")
+            and not reg.get("requested_out")
+        ):
+            daily_patch["status"] = "wfh"
+
+        db.table("daily_attendance").update(daily_patch).eq(
+            "workspace_id", ctx.workspace_id
+        ).eq("member_id", reg["member_id"]).eq("work_date", reg["work_date"]).execute()
 
     return decided
 

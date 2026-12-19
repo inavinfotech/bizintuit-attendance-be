@@ -61,7 +61,7 @@ class RegularizationCreate(BaseModel):
     work_date: date
     requested_in: Optional[datetime] = None
     requested_out: Optional[datetime] = None
-    requested_status: Literal["present", "half_day", "wfh"] = "present"
+    requested_status: Literal["auto", "present", "half_day", "wfh"] = "auto"
     reason: str = Field(min_length=3, max_length=500)
 
 
